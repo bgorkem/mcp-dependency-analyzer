@@ -1,24 +1,28 @@
-# Building a Dependency Analyzer MCP Server in TypeScript: A Deep Dive
+# Building a Dependency Analyzer MCP Server in TypeScript
 
-*A hands-on journey through MCP's three primitives: Tools, Resources, and Prompts*
+*A hands-on guide to MCP's three primitives — Tools, Resources, and Prompts — through a practical project.*
 
 ---
 
-## Introduction
+If you've been following the AI tooling space, you've probably heard of [MCP (Model Context Protocol)](https://modelcontextprotocol.io) — Anthropic's open standard for connecting AI assistants to external data and capabilities. But most tutorials stop at "hello world" examples.
 
-If you've been following the AI tooling space, you've probably heard of MCP (Model Context Protocol) — Anthropic's open standard for connecting AI assistants to external data and capabilities. But most tutorials stop at "hello world" examples. 
+In this post, we're building something real: a **Dependency Analyzer MCP Server** that gives Claude the ability to run npm security audits and check for outdated packages. Along the way, I'll share the gotchas, the "aha" moments, and what the docs don't tell you.
 
-In this post, I'm building something practical: a **Dependency Analyzer MCP Server** that exposes npm security audits and outdated package checks to Claude. Along the way, I'll share the gotchas, the "aha" moments, and what the docs don't tell you.
+> **Source code:** [github.com/bgorkem/mcp-dependency-analyzer](https://github.com/bgorkem/mcp-dependency-analyzer)
 
-**Source code:** [github.com/bgorkem/mcp-dependency-analyzer](https://github.com/bgorkem/mcp-dependency-analyzer)
+### What we're building
 
-**What we're building:**
-- **Tools**: `check-outdated` and `security-audit` — actions Claude can invoke
-- **Resources**: Expose `package.json` as readable data
-- **Prompts**: Reusable templates for security reviews and upgrade planning
+| Primitive | What it does | Who triggers it |
+|-----------|-------------|-----------------|
+| **Resources** | Expose `package.json` as readable data | The client pulls it |
+| **Tools** | `check-outdated` and `security-audit` | The AI invokes them |
+| **Prompts** | Templates for security reviews & upgrade plans | The user selects them |
 
-**Prerequisites:**
-- Node.js 18+ 
+This three-way distinction — *client, model, user* — is the core mental model of MCP.
+
+### Prerequisites
+
+- Node.js 18+
 - TypeScript basics
 - A project with a `package.json` to analyze
 
@@ -30,14 +34,16 @@ In this post, I'm building something practical: a **Dependency Analyzer MCP Serv
 npm init -y
 npm install @modelcontextprotocol/sdk zod
 npm install -D typescript @types/node
-
 ```
 
-- @modelcontextprotocol/sdk — the official MCP SDK (handles the protocol, transports, etc.)
-- zod — used by the SDK for input validation on tools
-- typescript + @types/node — dev tooling
+| Package | Purpose |
+|---------|---------|
+| `@modelcontextprotocol/sdk` | The official MCP SDK — protocol, transports, primitives |
+| `zod` | Input validation for tools (the SDK uses it internally) |
+| `typescript` + `@types/node` | Dev tooling |
 
-Setup `tsconfig.json`
+Create `tsconfig.json`:
+
 ```json
 {
   "compilerOptions": {
@@ -53,9 +59,10 @@ Setup `tsconfig.json`
   "include": ["src/**/*"]
 }
 ```
-- module and moduleResolution should be "Node 16" which works with MCP SDK
 
-Update your `package.json` with module type and scripts 
+> **Why Node16?** The `module` and `moduleResolution` must be `"Node16"` — this is what the MCP SDK expects for native Node ESM. Don't use `"ESNext"` or `"bundler"` here.
+
+Update `package.json` with the module type and scripts:
 
 ```json
 {
@@ -66,38 +73,36 @@ Update your `package.json` with module type and scripts
   }
 }
 ```
-"type": "module" is essential — it tells Node to treat .js files as ES Modules. Without this, you'll hit ERR_REQUIRE_ESM errors at runtime.
 
-Create an initial index.ts page in `src/index.ts` with just the imports for now
+> **`"type": "module"`** is essential. Without it, Node treats `.js` files as CommonJS and you'll hit `ERR_REQUIRE_ESM` at runtime.
+
+Create `src/index.ts` with just the imports:
 
 ```typescript
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-
 ```
 
-On your command line run npx tsc --noEmit to verify everything compiles
+Verify everything compiles:
 
-Note the .js extensions on those imports — this is an ESM gotcha. TypeScript with Node16 module resolution requires you to write .js even though the source files are .ts. The compiler resolves them correctly.
+```bash
+npx tsc --noEmit
+```
+
+> **ESM gotcha:** Note the `.js` extensions on those imports. TypeScript with Node16 resolution requires `.js` even though the source files are `.ts`. The compiler resolves them correctly — but it trips up everyone the first time.
 
 ---
 
-## Step 2: Build the Server Skeleton
+## Step 2: The Server Skeleton
 
-Before we add the three primitives, you need the server instance and the startup logic. Update `src/index.ts` to:
-
-- Create the server — McpServer takes a name and version:
+Before adding primitives, we need the server instance and startup logic:
 
 ```typescript
 const server = new McpServer({
   name: "dependency-analyzer",
   version: "1.0.0",
 });
-```
 
-- Connect it to stdio transport and start — wrap it in an async main function:
-
-```typescript
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -105,22 +110,28 @@ async function main() {
 }
 
 main().catch(console.error);
-
 ```
 
-Important notes: 
+Two things worth noting:
 
-- **StdioServerTransport** — MCP servers communicate over stdin/stdout. This is how Claude Desktop (or any MCP client) talks to your server. The server reads JSON-RPC messages from stdin and writes responses to stdout.
+- **StdioServerTransport** — MCP servers communicate over stdin/stdout. The server reads JSON-RPC messages from stdin and writes responses to stdout. This is how Claude Desktop (or any MCP client) talks to your server.
 
-- **console.error** for logging, not console.log — this is a common gotcha!. Since stdout is the protocol channel, anything you console.log will corrupt the JSON-RPC stream. Always use console.error for debug output.
+- **`console.error`, not `console.log`** — Since stdout *is* the protocol channel, anything you `console.log` will corrupt the JSON-RPC stream. Always use `console.error` for debug output. This one will bite you if you forget.
 
 ---
 
 ## Step 3: Implementing Resources
 
-Resources are data you expose for the AI to read — think of them as GET endpoints. The client can list them and read their contents. We'll expose `package.json` of a target project.
+Resources are **data you expose for the AI to read** — think of them as GET endpoints. The client can list them and read their contents. We'll expose `package.json`.
 
-Add this between your server declaration and `main()` function:
+First, add the imports and project directory resolution:
+
+```typescript
+import fs from "node:fs/promises";
+const PROJECT_DIR = process.argv[2] || process.cwd();
+```
+
+Then register the resource (between server declaration and `main()`):
 
 ```typescript
 server.resource(
@@ -144,31 +155,25 @@ server.resource(
   }
 );
 ```
-And add this import at the top of the file:
 
-```typescript
-import fs from "node:fs/promises";
-const PROJECT_DIR = process.argv[2] || process.cwd();
-```
+**Breaking down `server.resource()`:**
 
-Key things to understand about `server.resource()`:
+1. `"package-json"` — human-readable name
+2. `"file:///package.json"` — the resource URI (the `file://` scheme is conventional for local files)
+3. `{ description: ... }` — metadata for the client
+4. `async (uri) => { ... }` — handler that returns content. It receives the parsed URI as a `URL` object (hence `uri.href`)
 
-1. First arg ("package-json") — a human-readable name for the resource
-1. Second arg ("file:///package.json") — the URI. Resources are identified by URIs. The file:// scheme is conventional for local files
-1. Third arg — metadata object with a description
-1. Fourth arg — the async handler that returns the content. It receives the parsed URI as a URL object (that's why we use uri.href)
+The return shape matters: `contents` is an array of content items, each with `uri`, `text`, and optionally `mimeType`. This is how MCP standardizes data exchange — everything comes back as typed content blocks.
 
-The return shape matters: `contents` is an array of content items, each with uri, text (for text content), and optionally mimeType. This is how MCP standardizes data exchange — everything comes back as typed content blocks.
-
-*Resources are pull-based. The client decides when to read them. This is different from tools (which are invoked by the AI) and prompts (which are selected by the user). This three-way distinction is the core mental model of MCP.*
+> **Key insight:** Resources are *pull-based*. The client decides when to read them. This is fundamentally different from tools (invoked by the AI) and prompts (selected by the user).
 
 ---
 
 ## Step 4: Implementing Tools
 
-Tools are actions the AI can invoke. Unlike resources (which the client pulls), tools are called by the model when it decides it needs them. We're building two: `check-outdated` and `security-audit`.
+Tools are **actions the AI can invoke**. Unlike resources (which the client pulls), tools are called by the model when it decides it needs them. We're building two.
 
-You'll need new imports and declarations at the top:
+Add the new imports:
 
 ```typescript
 import { z } from "zod";
@@ -178,15 +183,16 @@ import { promisify } from "node:util";
 const execAsync = promisify(exec);
 ```
 
-### 4a. `check-outdated` tool
-After resource registration part add this code to register first tool
+### `check-outdated`
 
 ```typescript
 server.tool(
   "check-outdated",
   "Check for outdated npm dependencies in the project",
   {
-    path: z.string().optional().describe("Path to the project directory (defaults to current directory)"),
+    path: z.string().optional().describe(
+      "Path to the project directory (defaults to current directory)"
+    ),
   },
   async ({ path }) => {
     const cwd = path || PROJECT_DIR;
@@ -197,7 +203,6 @@ server.tool(
       };
     } catch (error: unknown) {
       const execError = error as { stdout?: string; stderr?: string };
-      // npm outdated exits with code 1 when outdated packages exist — this is expected
       if (execError.stdout) {
         return {
           content: [{ type: "text" as const, text: execError.stdout }],
@@ -212,14 +217,16 @@ server.tool(
 );
 ```
 
-### 4b. `security-outdated` tool
+### `security-audit`
 
 ```typescript
 server.tool(
   "security-audit",
   "Run npm audit to check for known vulnerabilities",
   {
-    path: z.string().optional().describe("Path to the project directory (defaults to current directory)"),
+    path: z.string().optional().describe(
+      "Path to the project directory (defaults to current directory)"
+    ),
   },
   async ({ path }) => {
     const cwd = path || PROJECT_DIR;
@@ -230,7 +237,6 @@ server.tool(
       };
     } catch (error: unknown) {
       const execError = error as { stdout?: string; stderr?: string };
-      // npm audit exits with non-zero when vulnerabilities are found — this is expected
       if (execError.stdout) {
         return {
           content: [{ type: "text" as const, text: execError.stdout }],
@@ -243,24 +249,22 @@ server.tool(
     }
   }
 );
-
 ```
 
-- `server.tool()` signature: name, description, Zod schema for inputs, async handler. The SDK validates inputs against the Zod schema automatically — you never write manual validation.
-- The Zod schema IS the input contract. The .describe() calls become the parameter descriptions the AI sees. This is how the model knows what to pass.
-- `npm outdated` and npm audit both exit non-zero on "findings" — outdated packages or vulnerabilities aren't errors, they're results. That's why we catch the error and check for stdout. This is a real gotcha you'll want to highlight.
-- `type: "text" as const` — TypeScript needs the const assertion here so it narrows the type to the literal "text" instead of string.
-- `isError: true` — signals to the client that this is an error result, not normal output.
+**Key takeaways:**
+
+- **The Zod schema IS the input contract.** The `.describe()` calls become the parameter descriptions the AI sees — this is how the model knows what to pass. The SDK validates inputs automatically.
+- **`npm outdated` and `npm audit` both exit non-zero on findings.** Outdated packages or vulnerabilities aren't errors — they're results. That's why we catch the error and check for `stdout`. This is a real gotcha.
+- **`type: "text" as const`** — TypeScript needs the const assertion to narrow the type to the literal `"text"` instead of `string`.
+- **`isError: true`** — signals to the client that this is an error result, not normal output.
 
 ---
 
 ## Step 5: Implementing Prompts
 
-Prompts are reusable templates that the user selects from the client UI. They're not called by the AI and not pulled automatically — the user picks them, the client expands them into messages, and those messages seed the conversation.
+Prompts are **reusable templates that the user selects** from the client UI. They're not called by the AI and not pulled automatically — the user picks them, the client expands them into messages, and those messages seed the conversation.
 
-Add these after your tool registrations:
-
-### 5a. `security-review` prompt
+### `security-review`
 
 ```typescript
 server.prompt(
@@ -285,10 +289,9 @@ server.prompt(
     };
   }
 );
-
 ```
 
-### 5b. `upgrade-plan` prompt
+### `upgrade-plan`
 
 ```typescript
 server.prompt(
@@ -313,105 +316,96 @@ server.prompt(
     };
   }
 );
- 
 ```
 
-- Prompts return messages, not raw text. Each message has a role ("user" or "assistant") and content. This is how prompts can set up multi-turn conversations — you could return a user message and a pre-filled assistant message.
-- Prompts can take arguments — same Zod schema pattern as tools. The client UI collects these from the user before expanding the prompt.
-- Prompts can reference tools by name in their text. The AI sees the expanded prompt and knows which tools are available, so it can follow the instructions to call security-audit or check-outdated.
-- The mental model: Resources = data the client reads, Tools = actions the AI invokes, Prompts = workflows the user initiates. Three primitives, three actors (client, model, user).
+**Key takeaways:**
+
+- **Prompts return `messages`, not raw text.** Each message has a `role` and `content`. You could return both a user message and a pre-filled assistant message to set up a multi-turn conversation.
+- **Prompts can take arguments** — same Zod schema pattern as tools. The client UI collects these from the user before expanding the prompt.
+- **Prompts can reference tools by name.** The AI sees the expanded prompt, knows which tools are available, and follows the instructions to call them.
 
 ---
 
 ## Step 6: Testing with MCP Inspector
 
-MCP Inspector is a web-based debugging tool that lets you interact with your server without needing Claude Desktop. It connects to your server over stdio and gives you a UI to list resources, call tools, and expand prompts.
+[MCP Inspector](https://github.com/modelcontextprotocol/inspector) is a web-based debugging tool that lets you interact with your server without needing Claude Desktop.
 
-### Build and run the inspector
-
-First, build your project:
+Build and launch:
 
 ```bash
 npm run build
-```
-Then launch the inspector:
-
-```bash
 npx @modelcontextprotocol/inspector node dist/index.js
 ```
 
-This starts a local web UI (usually at http://localhost:6274). Open it in your browser.
+Open `http://localhost:6274` and walk through each tab:
 
+1. **Resources** — click `package-json` to read the contents
+2. **Tools** — call `check-outdated` and `security-audit` with no arguments
+3. **Prompts** — expand `security-review` and `upgrade-plan` to see the generated messages
 
-### What to test
-Walk through each primitive in the inspector UI:
-
-1. Resources tab — You should see package-json listed. Click it to read the contents. It should return your project's package.json.
-
-2. Tools tab — You should see check-outdated and security-audit. Try calling each one with no arguments (empty path). They'll run against the current project directory.
-- `check-outdated` should return JSON showing your SDK and zod versions vs latest
-- `security-audit` should return the audit results
-3. Prompts tab — You should see security-review and upgrade-plan. Expand them to see the generated messages with the embedded package.json content.
-
-**Gotcha**
-
-The inspector runs your server from wherever node is invoked. If check-outdated or security-audit fails with "no package.json found", it means process.cwd() isn't your project directory. You can fix this by passing the absolute path as the path argument in the inspector.
+> **Gotcha:** The inspector runs your server from wherever `node` is invoked. If tools fail with "no package.json found", pass the absolute path as the `path` argument.
 
 ---
 
 ## Step 7: Connecting to Claude Desktop
 
-Now let's wire this up to Claude Desktop so you can use it in real conversations.
-
-### Build the project
+Build the project:
 
 ```bash
 npm run build
 ```
-
-### Configure Claude Desktop
 
 Open your Claude Desktop config file:
 
 - **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
 
-Add your server to the `mcpServers` object:
+Add your server:
 
 ```json
 {
   "mcpServers": {
     "dependency-analyzer": {
       "command": "node",
-      "args": ["/absolute/path/to/mcp-dependency-analyzer/dist/index.js",
-               "/absolute/path/to/project-you-want-to-analyze"]
+      "args": [
+        "/absolute/path/to/mcp-dependency-analyzer/dist/index.js",
+        "/absolute/path/to/project-you-want-to-analyze"
+      ]
     }
   }
 }
 ```
 
-Replace both paths with real absolute paths on your machine. The `cwd` is important — it controls where `process.cwd()` resolves to, which is where the tools will look for `package.json` and run `npm` commands.
+The second argument is the project directory to analyze. Restart Claude Desktop (it doesn't hot-reload config), and you should see your tools available.
 
-### Restart Claude Desktop
+Try asking Claude: *"Can you check if any of my dependencies are outdated?"*
 
-Fully quit and reopen Claude Desktop. It reads the config on startup.
-
-### Verify it's connected
-
-You should see a hammer icon (🔨) in the Claude Desktop input area. Click it and you should see your two tools listed: `check-outdated` and `security-audit`.
-
-Try asking Claude:
-
-> "Can you check if any of my dependencies are outdated?"
-
-Claude should invoke the `check-outdated` tool and analyze the results for you.
-
-### Gotchas
-
-- **Absolute paths only** — relative paths in the config won't resolve correctly.
-- **`cwd` matters** — without it, your server runs in an undefined directory and `npm outdated` / `npm audit` will fail to find `package.json`.
-- **Restart required** — Claude Desktop does not hot-reload MCP config. Every config change requires a full restart.
-- **Check logs** — if the server doesn't appear, check `~/Library/Logs/Claude/mcp*.log` (macOS) for error output. Remember, your `console.error` messages end up here.
+> **Gotchas:**
+> - Use **absolute paths only** — relative paths won't resolve correctly
+> - The **`cwd` config field is unreliable** for setting `process.cwd()` — that's why we pass the project path as a CLI argument instead
+> - **Restart required** after every config change
+> - **Check logs** at `~/Library/Logs/Claude/mcp*.log` (macOS) if the server doesn't appear
 
 ---
 
+## Lessons Learned
+
+1. **ESM imports need `.js` extensions** even in `.ts` files with Node16 resolution
+2. **`console.error` not `console.log`** — stdout is the protocol channel
+3. **`npm outdated` / `npm audit` exit non-zero on findings** — not actual errors, handle accordingly
+4. **`type: "text" as const`** — TypeScript literal narrowing is required by the SDK types
+5. **`"type": "module"`** in `package.json` is mandatory for ESM
+6. **Use CLI arguments for paths**, not `cwd` config — it's more portable and reliable
+7. **Three primitives, three actors** — Resources (client reads), Tools (AI invokes), Prompts (user selects)
+
+---
+
+## Wrapping Up
+
+MCP's power comes from its simplicity: three primitives, a clean protocol, and a standard way for AI to interact with the outside world. This dependency analyzer is a small example, but the pattern scales — you could expose databases, APIs, file systems, or any external capability through the same interface.
+
+The full source code is on [GitHub](https://github.com/bgorkem/mcp-dependency-analyzer). Clone it, point it at your own projects, and see what Claude finds.
+
+---
+
+*Have questions or want to share your own MCP experiments? Drop a comment below.*
