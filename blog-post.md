@@ -10,6 +10,8 @@ If you've been following the AI tooling space, you've probably heard of MCP (Mod
 
 In this post, I'm building something practical: a **Dependency Analyzer MCP Server** that exposes npm security audits and outdated package checks to Claude. Along the way, I'll share the gotchas, the "aha" moments, and what the docs don't tell you.
 
+**Source code:** [github.com/bgorkem/mcp-dependency-analyzer](https://github.com/bgorkem/mcp-dependency-analyzer)
+
 **What we're building:**
 - **Tools**: `check-outdated` and `security-audit` — actions Claude can invoke
 - **Resources**: Expose `package.json` as readable data
